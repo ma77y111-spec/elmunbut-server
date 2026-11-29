@@ -296,6 +296,7 @@ function currentPlayer(room) {
 
 function stateFor(room, viewer) {
   if (room.game === 'flip7') return f7StateFor(room, viewer);
+  if (room.game === 'vengeance') return vStateFor(room, viewer);
   return {
     type: 'state',
     game: 'fivecrowns',
@@ -402,7 +403,9 @@ function statFor(room, player) {
   if (!s) {
     s = room.game === 'flip7'
       ? { busts: 0, scSaves: 0, freeze: 0, flip3: 0, second: 0, flip7s: 0, bestBank: 0 }
-      : { outs: 0, wilds: 0, bestRounds: 0, worstRound: 0 };
+      : room.game === 'vengeance'
+        ? { busts: 0, flip7s: 0, bestRound: 0, stolen: 0, robbed: 0 }
+        : { outs: 0, wilds: 0, bestRounds: 0, worstRound: 0 };
     room.stats[player.id] = s;
   }
   return s;
@@ -1116,6 +1119,715 @@ function f7BotTarget(room) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Flip 7: With a Vengeance (Matthew, 29 Nov 2026)                     */
+/*                                                                     */
+/* The standalone meaner variant, as its own game ('vengeance') on     */
+/* the same room scaffolding. Rules grounded in the published          */
+/* rulebook (The Op, Ruleset Edition 1):                               */
+/* - 108 cards: numbers 0-13 (thirteen 13s counting the Lucky 13,      */
+/*   seven 7s counting the Unlucky 7, one Zero), negative modifiers    */
+/*   (-2/-4/-6/-8/-10 and a divide-by-2, one each) and actions x2      */
+/*   (Just One More, Swap, Steal, Discard, Flip Four). No Freeze,      */
+/*   no Flip Three, no Second Chance.                                  */
+/* - One card is dealt to each player to open the round, resolving     */
+/*   actions/modifiers as they land.                                   */
+/* - Staying does NOT protect you: scores settle only at round end,    */
+/*   and stayed players can still be targeted by every action and      */
+/*   modifier. Only busted players are out of reach.                   */
+/* - Special numbers: The Zero scores 0 unless you Flip 7 and forces   */
+/*   you to keep hitting; Unlucky 7 discards all your other number     */
+/*   and modifier cards when it lands and can never bust you on        */
+/*   arrival; Lucky 13 lets you hold a second 13 (a third busts).      */
+/*   Specials stop working the moment they leave your line, so         */
+/*   losing a Lucky 13 while holding two other 13s busts you, and      */
+/*   gaining a duplicate through a Steal or Swap busts the gainer.     */
+/* - Flip Four: the target flips 4 one at a time; number cards         */
+/*   resolve at once (Unlucky 7 clears immediately), action and        */
+/*   modifier cards queue and resolve in order afterwards, only        */
+/*   if the player has not busted.                                     */
+/* - Scoring: sum numbers, halve for the divide card (round down),     */
+/*   subtract the minus modifiers (never below zero), +15 for a        */
+/*   Flip 7. The game ends at the end of the round in which someone    */
+/*   reaches 200; the highest total wins. No chase rule.               */
+/* ------------------------------------------------------------------ */
+let vSeq = 0;
+
+function vCreateDeck() {
+  const cards = [];
+  const add = (c) => cards.push(Object.assign({ id: 'v' + (++vSeq) }, c));
+  for (let v = 1; v <= 13; v++) {
+    const n = v === 13 ? 12 : v === 7 ? 6 : v;
+    for (let i = 0; i < n; i++) add({ kind: 'number', value: v });
+  }
+  add({ kind: 'number', value: 0, special: 'zero' });
+  add({ kind: 'number', value: 7, special: 'unlucky7' });
+  add({ kind: 'number', value: 13, special: 'lucky13' });
+  for (const m of [2, 4, 6, 8, 10]) add({ kind: 'modifier', value: m, mod: 'minus' });
+  add({ kind: 'modifier', value: 2, mod: 'divide' });
+  for (let i = 0; i < 2; i++) add({ kind: 'action', action: 'jom' });
+  for (let i = 0; i < 2; i++) add({ kind: 'action', action: 'swap' });
+  for (let i = 0; i < 2; i++) add({ kind: 'action', action: 'steal' });
+  for (let i = 0; i < 2; i++) add({ kind: 'action', action: 'discard' });
+  for (let i = 0; i < 2; i++) add({ kind: 'action', action: 'flip4' });
+  return cards;
+}
+
+function vNumbers(p) {
+  return p.line.filter(c => c.kind === 'number' && !c.bust);
+}
+function vUniqueCount(p) {
+  return new Set(vNumbers(p).map(c => c.value)).size;
+}
+function vHasSpecial(p, special) {
+  return p.line.some(c => c.kind === 'number' && !c.bust && c.special === special);
+}
+function vHasZero(p) { return vHasSpecial(p, 'zero'); }
+
+/* The duplicate a player is holding, if any: every value is limited to
+ * one copy, except 13s — two are allowed while the Lucky 13 is held. */
+function vDupValue(p) {
+  const counts = {};
+  for (const c of vNumbers(p)) counts[c.value] = (counts[c.value] || 0) + 1;
+  for (const v of Object.keys(counts)) {
+    const limit = Number(v) === 13 && vHasSpecial(p, 'lucky13') ? 2 : 1;
+    if (counts[v] > limit) return Number(v);
+  }
+  return null;
+}
+
+function vLineScore(p) {
+  if (p.status === 'busted') return 0;
+  const nums = vNumbers(p);
+  if (!nums.length) return 0;
+  if (vHasZero(p) && vUniqueCount(p) < 7) return 0;
+  let total = nums.reduce((s, c) => s + c.value, 0);
+  if (p.line.some(c => c.kind === 'modifier' && c.mod === 'divide')) total = Math.floor(total / 2);
+  let minus = 0;
+  for (const c of p.line) if (c.kind === 'modifier' && c.mod === 'minus') minus += c.value;
+  total = Math.max(0, total - minus);
+  if (vUniqueCount(p) >= 7) total += 15;
+  return total;
+}
+function vWorth(p) {
+  return p.status === 'busted' ? 0 : vLineScore(p);
+}
+
+function vStateFor(room, viewer) {
+  return {
+    type: 'state',
+    game: 'vengeance',
+    version: room.version,
+    code: room.code,
+    phase: room.phase, // lobby | playing | round_end | game_end
+    round: room.round,
+    currentPlayerId: room.currentPlayerId,
+    deckCount: room.stock.length,
+    dealing: room.vStage === 'deal', // the opening deal is still landing
+    flipping: room.vseq.length > 0, // a Flip Four sequence is mid-flight
+    ending: !!room.vEnding,
+    pendingAction: room.vPending ? {
+      kind: room.vPending.kind, byId: room.vPending.byId,
+      card: room.vPendingCard ? {
+        kind: room.vPendingCard.kind,
+        action: room.vPendingCard.action || null,
+        mod: room.vPendingCard.mod || null,
+        value: room.vPendingCard.value != null ? room.vPendingCard.value : null,
+      } : null,
+    } : null,
+    you: viewer ? { id: viewer.id } : null,
+    players: room.players.map(p => ({
+      id: p.id,
+      name: p.name,
+      isBot: p.isBot,
+      connected: p.isBot ? true : p.connected,
+      isHost: p.id === room.hostId,
+      isCurrent: p.id === room.currentPlayerId,
+      totalScore: p.totalScore,
+      status: p.status, // in | stayed | busted
+      line: p.line, // every card is public in Vengeance too
+      uniqueCount: vUniqueCount(p),
+      lineScore: vWorth(p),
+      roundGained: p.roundGained || 0,
+    })),
+    lastRoundResult: room.lastRoundResult,
+    winners: room.winners,
+    lastEvent: room.lastEvent,
+    stats: room.stats || null,
+  };
+}
+
+function vStartRound(room) {
+  if (!Array.isArray(room.vUsed)) room.vUsed = [];
+  if (room.round === 1 || !room.vDeckInPlay) {
+    room.stock = shuffle(vCreateDeck());
+    room.vUsed = [];
+    room.vDeckInPlay = true;
+  } else {
+    for (const p of room.players) room.vUsed.push(...p.line);
+    room.vUsed.push(...room.vdiscard);
+  }
+  room.vdiscard = [];
+  room.vseq = [];
+  room.vQueue = [];
+  room.vPending = null;
+  room.vPendingCard = null;
+  room.vJomStayId = null;
+  room.vTurnDone = false;
+  room.vFlip7Id = null;
+  room.vEnding = false;
+  room.vStage = 'deal';
+  room.vDealIdx = 0;
+  for (const p of room.players) {
+    p.line = [];
+    p.status = 'in';
+    p.banked = 0;
+    p.roundGained = 0;
+  }
+  room.phase = 'playing';
+  if (room.round === 1) room.scoreRecorded = false;
+  const starter = room.players[(room.round - 1) % room.players.length];
+  room.currentPlayerId = starter.id;
+  room.lastEvent = 'Round ' + room.round + ' — dealing one card each';
+  broadcast(room);
+  vContinue(room);
+}
+
+function vDraw(room) {
+  if (!room.stock.length) {
+    const back = [...(room.vUsed || []), ...room.vdiscard];
+    if (!back.length) return null;
+    room.stock = shuffle(back);
+    room.vUsed = [];
+    room.vdiscard = [];
+    room.lastEvent = 'Deck shuffled — used cards are back in';
+    broadcastEvent(room, 'deck_shuffled', {});
+  }
+  return room.stock.pop();
+}
+
+function vSchedule(room, delay, fn) {
+  if (room.vScheduled) return;
+  room.vScheduled = true;
+  setTimeout(() => {
+    room.vScheduled = false;
+    if (room.phase !== 'playing') return;
+    fn();
+  }, delay);
+}
+
+/* One driver for everything, mirroring f7Continue: target prompts,
+ * Flip Four sequences, their deferred card queue, the opening deal
+ * and turn decisions can never fight over the flow. */
+function vContinue(room) {
+  if (room.phase !== 'playing' || room.vEnding) return;
+  if (room.vPending) {
+    const by = room.players.find(p => p.id === room.vPending.byId);
+    if (by && by.isBot) vSchedule(room, F7_BOT_TARGET_MS, () => vBotTarget(room));
+    return;
+  }
+  if (room.vseq.length) {
+    vSchedule(room, F7_FLIP_MS, () => vSeqStep(room));
+    return;
+  }
+  if (room.vQueue.length) {
+    const next = room.vQueue.shift();
+    const flipper = room.players.find(p => p.id === next.byId);
+    // A card queued during a Flip Four can surface after the table has
+    // changed (its targets busted or their cards gone): with nothing
+    // left to target it is discarded, exactly like the opening-deal
+    // fizzle, rather than leaving the flipper stuck on a prompt.
+    if (!flipper || !vTargetViable(room, flipper, next.kind)) {
+      room.vdiscard.push(next.card);
+      room.lastEvent = 'The flipped ' + vCardLabel(next.card) + ' had no target left and was discarded';
+      broadcast(room);
+      vContinue(room);
+      return;
+    }
+    room.vPending = { kind: next.kind, byId: next.byId };
+    room.vPendingCard = next.card;
+    room.lastEvent = next.byName + ' must resolve the flipped ' + vCardLabel(next.card);
+    broadcast(room);
+    vContinue(room);
+    return;
+  }
+  // A Just One More chain has fully unwound: the forced stay lands.
+  if (room.vJomStayId) {
+    const t = room.players.find(p => p.id === room.vJomStayId);
+    room.vJomStayId = null;
+    if (t && t.status === 'in') {
+      t.status = 'stayed';
+      room.lastEvent = t.name + ' must stay (Just One More)';
+      broadcast(room);
+    }
+  }
+  if (room.vStage === 'deal') {
+    vSchedule(room, F7_FLIP_MS, () => vDealStep(room));
+    return;
+  }
+  if (room.vTurnDone) {
+    room.vTurnDone = false;
+    vAdvance(room);
+    return;
+  }
+  const p = currentPlayer(room);
+  if (!p || p.status !== 'in') { vAdvance(room); return; }
+  if (p.isBot) vSchedule(room, F7_BOT_DELAY_MS, () => vBotDecision(room));
+}
+
+/* Can this targeted card be played at all right now? Steal needs a
+ * card in another live player's line, Swap needs cards in two live
+ * players' lines, Discard needs any live card at all. Modifiers, Just
+ * One More and Flip Four can always land (on yourself if need be). */
+function vTargetViable(room, player, kind) {
+  if (kind === 'steal') return room.players.some(p => p !== player && p.status !== 'busted' && p.line.length);
+  if (kind === 'swap') return room.players.filter(p => p.status !== 'busted' && p.line.length).length >= 2;
+  if (kind === 'discard') return room.players.some(p => p.status !== 'busted' && p.line.length);
+  return true;
+}
+
+function vCardLabel(card) {
+  if (card.kind === 'number') {
+    if (card.special === 'zero') return 'Zero';
+    if (card.special === 'unlucky7') return 'Unlucky 7';
+    if (card.special === 'lucky13') return 'Lucky 13';
+    return String(card.value);
+  }
+  if (card.kind === 'modifier') return card.mod === 'divide' ? '÷2' : '−' + card.value;
+  return { jom: 'Just One More', swap: 'Swap', steal: 'Steal', discard: 'Discard', flip4: 'Flip Four' }[card.action] || 'action';
+}
+
+function vAdvance(room) {
+  const n = room.players.length;
+  const cur = room.players.findIndex(p => p.id === room.currentPlayerId);
+  for (let step = 1; step <= n; step++) {
+    const cand = room.players[(cur + step) % n];
+    if (cand.status === 'in') {
+      room.currentPlayerId = cand.id;
+      room.lastEvent = cand.name + ' to play';
+      broadcast(room);
+      vContinue(room);
+      return;
+    }
+  }
+  vEndRound(room);
+}
+
+function vEndRound(room) {
+  if (room.phase !== 'playing' || room.vEnding) return;
+  room.vEnding = true;
+  broadcast(room);
+  setTimeout(() => {
+    if (room.phase === 'playing') vScoreRound(room);
+  }, F7_END_BEAT_MS);
+}
+
+function vBust(room, player, why) {
+  if (player.status === 'busted') return;
+  player.status = 'busted';
+  statFor(room, player).busts++;
+  room.vseq = room.vseq.filter(s => s.playerId !== player.id);
+  room.lastEvent = player.name + ' busted — ' + why;
+}
+
+function vCheckFlip7(room, player) {
+  if (room.vFlip7Id || player.status === 'busted') return;
+  if (vUniqueCount(player) >= 7) {
+    room.vFlip7Id = player.id;
+    statFor(room, player).flip7s++;
+    room.lastEvent = player.name + ' flipped 7 different numbers — Flip 7! +15';
+    vEndRound(room);
+  }
+}
+
+/* Re-validate a line after cards left it (a stolen or discarded Lucky
+ * 13 can strand a pair of plain 13s, which then busts). */
+function vRevalidate(room, player) {
+  if (player.status === 'busted') return;
+  const dup = vDupValue(player);
+  if (dup != null) vBust(room, player, 'left holding two ' + dup + 's');
+  else vCheckFlip7(room, player);
+}
+
+/* A card has just been gained through a Steal or Swap: an Unlucky 7
+ * clears the gainer's line (specials affect you when you get them);
+ * any other number is checked for a duplicate bust and a Flip 7. */
+function vAfterGain(room, player, card) {
+  if (player.status === 'busted' || card.kind !== 'number') return;
+  if (card.special === 'unlucky7') vResolveNumber(room, player, card, false);
+  else vRevalidate(room, player);
+}
+
+/* Resolve a number card that has just landed in `player`'s line (it is
+ * already pushed). Handles the Unlucky 7 clear, the bust flag on a
+ * drawn duplicate, and the Flip 7 check. */
+function vResolveNumber(room, player, card, wasDrawn) {
+  if (card.special === 'unlucky7') {
+    const cleared = player.line.filter(c => c !== card);
+    room.vdiscard.push(...cleared);
+    player.line = [card];
+    room.lastEvent = player.name + ' flipped the Unlucky 7 — everything else is discarded';
+    vCheckFlip7(room, player);
+    return;
+  }
+  const dup = vDupValue(player);
+  if (dup != null) {
+    if (wasDrawn) card.bust = true;
+    vBust(room, player, 'two ' + dup + 's');
+    return;
+  }
+  room.lastEvent = player.name + ' flipped ' + vCardLabel(card);
+  vCheckFlip7(room, player);
+}
+
+/* A card flips for `player` (a hit, the deal, a Just One More card).
+ * In a Flip Four sequence (inSeq) action and modifier cards queue
+ * instead of resolving at once. */
+function vFlipCard(room, player, card, inSeq) {
+  if (card.kind === 'number') {
+    player.line.push(card);
+    vResolveNumber(room, player, card, true);
+    return;
+  }
+  if (inSeq) {
+    room.vQueue.push({ kind: card.kind === 'modifier' ? 'modifier' : card.action, byId: player.id, byName: player.name, card });
+    room.lastEvent = player.name + ' flipped ' + vCardLabel(card) + ' — it resolves after the Flip Four';
+    return;
+  }
+  if (card.kind === 'action' && (card.action === 'steal' || card.action === 'swap' || card.action === 'discard')) {
+    // Fizzle check: with nothing on the table to target, the card is
+    // simply discarded (the rulebook's opening-deal case).
+    if (!vTargetViable(room, player, card.action)) {
+      room.vdiscard.push(card);
+      room.lastEvent = player.name + ' flipped ' + vCardLabel(card) + ' — no cards to target, discarded';
+      return;
+    }
+  }
+  room.vPending = { kind: card.kind === 'modifier' ? 'modifier' : card.action, byId: player.id };
+  room.vPendingCard = card;
+  room.lastEvent = player.name + ' flipped ' + vCardLabel(card) + ' — choose a target';
+}
+
+function vDealStep(room) {
+  if (room.phase !== 'playing' || room.vEnding || room.vStage !== 'deal') return;
+  if (room.vDealIdx >= room.players.length) {
+    room.vStage = 'decide';
+    const starter = room.players[(room.round - 1) % room.players.length];
+    room.currentPlayerId = starter.id;
+    room.lastEvent = 'Cards dealt — ' + starter.name + ' to play';
+    broadcast(room);
+    vContinue(room);
+    return;
+  }
+  const p = room.players[room.vDealIdx];
+  room.vDealIdx++;
+  if (p.status !== 'busted') {
+    const card = vDraw(room);
+    if (!card) { vEndRound(room); return; }
+    vFlipCard(room, p, card, false);
+  }
+  broadcast(room);
+  vContinue(room);
+}
+
+function vDoHit(room, player) {
+  if (room.phase !== 'playing') return 'the game is not in play';
+  if (room.vEnding) return 'the round is ending';
+  if (room.vStage === 'deal') return 'the deal is still landing';
+  if (room.vPending) return 'choose a target first';
+  if (room.vseq.length) return 'cards are still flipping';
+  if (currentPlayer(room) !== player) return 'not your turn';
+  if (player.status !== 'in') return 'you are out of this round';
+  room.vTurnDone = true;
+  const card = vDraw(room);
+  if (!card) { room.vTurnDone = false; vEndRound(room); return null; }
+  vFlipCard(room, player, card, false);
+  broadcast(room);
+  vContinue(room);
+  return null;
+}
+
+function vDoStay(room, player) {
+  if (room.phase !== 'playing') return 'the game is not in play';
+  if (room.vEnding) return 'the round is ending';
+  if (room.vStage === 'deal') return 'the deal is still landing';
+  if (room.vPending) return 'choose a target first';
+  if (room.vseq.length) return 'cards are still flipping';
+  if (currentPlayer(room) !== player) return 'not your turn';
+  if (player.status !== 'in') return 'you are out of this round';
+  if (vHasZero(player)) return 'the Zero forces you to keep hitting';
+  player.status = 'stayed';
+  room.lastEvent = player.name + ' stayed on ' + vLineScore(player) + ' — but their cards are still in the round';
+  broadcast(room);
+  vAdvance(room);
+  return null;
+}
+
+function vApplyTarget(room, player, targetId, cardId, cardId2) {
+  if (room.phase !== 'playing') return 'the game is not in play';
+  if (!room.vPending) return 'nothing needs a target';
+  if (room.vPending.byId !== player.id) return 'someone else is choosing a target';
+  const kind = room.vPending.kind;
+  const card = room.vPendingCard;
+  const target = room.players.find(p => p.id === targetId);
+  const findCard = (id) => {
+    for (const p of room.players) {
+      const c = p.line.find(x => x.id === id);
+      if (c) return { owner: p, card: c };
+    }
+    return null;
+  };
+  const done = (err) => {
+    if (err) return err;
+    room.vPending = null;
+    room.vPendingCard = null;
+    broadcast(room);
+    vContinue(room);
+    return null;
+  };
+
+  if (kind === 'modifier') {
+    if (!target || target.status === 'busted') return 'choose a player who has not busted';
+    target.line.push(card);
+    room.lastEvent = player.name + ' gave ' + target.name + ' the ' + vCardLabel(card) + ' modifier';
+    return done(null);
+  }
+  if (kind === 'jom') {
+    if (!target || target.status === 'busted') return 'choose a player who has not busted';
+    room.vdiscard.push(card);
+    room.lastEvent = player.name + ' played Just One More on ' + target.name;
+    room.vJomStayId = target.id;
+    // Clear the pending BEFORE the forced card flips, so a card the
+    // target must resolve becomes their own fresh prompt.
+    room.vPending = null;
+    room.vPendingCard = null;
+    const drawn = vDraw(room);
+    if (!drawn) { vEndRound(room); broadcast(room); return null; }
+    vFlipCard(room, target, drawn, false);
+    broadcast(room);
+    vContinue(room);
+    return null;
+  }
+  if (kind === 'flip4') {
+    if (!target || target.status === 'busted') return 'choose a player who has not busted';
+    room.vdiscard.push(card);
+    room.vseq.push({ playerId: target.id, left: 4 });
+    room.lastEvent = player.name + ' played Flip Four on ' + target.name;
+    return done(null);
+  }
+  if (kind === 'steal') {
+    const found = findCard(cardId);
+    if (!found) return 'choose a card to steal';
+    if (found.owner === player) return 'steal from another player';
+    if (found.owner.status === 'busted') return 'that player has busted';
+    found.owner.line = found.owner.line.filter(c => c !== found.card);
+    player.line.push(found.card);
+    statFor(room, player).stolen++;
+    statFor(room, found.owner).robbed++;
+    room.lastEvent = player.name + ' stole the ' + vCardLabel(found.card) + ' from ' + found.owner.name;
+    room.vdiscard.push(card);
+    vRevalidate(room, found.owner);
+    vAfterGain(room, player, found.card);
+    return done(null);
+  }
+  if (kind === 'discard') {
+    const found = findCard(cardId);
+    if (!found) return 'choose a card to discard';
+    if (found.owner.status === 'busted') return 'that player has busted';
+    found.owner.line = found.owner.line.filter(c => c !== found.card);
+    room.vdiscard.push(found.card);
+    if (found.owner !== player) statFor(room, found.owner).robbed++;
+    room.lastEvent = player.name + ' made ' + found.owner.name + ' discard the ' + vCardLabel(found.card);
+    room.vdiscard.push(card);
+    vRevalidate(room, found.owner);
+    return done(null);
+  }
+  if (kind === 'swap') {
+    const a = findCard(cardId);
+    const b = findCard(cardId2);
+    if (!a || !b) return 'choose two cards to swap';
+    if (a.card === b.card) return 'choose two different cards';
+    if (a.owner === b.owner) return 'the two cards must belong to different players';
+    if (a.owner.status === 'busted' || b.owner.status === 'busted') return 'both players must still be in the round';
+    a.owner.line = a.owner.line.filter(c => c !== a.card);
+    b.owner.line = b.owner.line.filter(c => c !== b.card);
+    a.owner.line.push(b.card);
+    b.owner.line.push(a.card);
+    room.lastEvent = player.name + ' swapped ' + a.owner.name + "'s " + vCardLabel(a.card) + ' with ' + b.owner.name + "'s " + vCardLabel(b.card);
+    room.vdiscard.push(card);
+    vAfterGain(room, a.owner, b.card);
+    vAfterGain(room, b.owner, a.card);
+    return done(null);
+  }
+  return 'unknown action';
+}
+
+function vSeqStep(room) {
+  const top = room.vseq[room.vseq.length - 1];
+  if (!top) { vContinue(room); return; }
+  const p = room.players.find(x => x.id === top.playerId);
+  if (!p || p.status === 'busted') {
+    room.vseq = room.vseq.filter(s => s !== top);
+    room.vQueue = room.vQueue.filter(q => q.byId !== (p && p.id)); // a busted player's queued cards never resolve
+    vContinue(room);
+    return;
+  }
+  const card = vDraw(room);
+  if (!card) { vEndRound(room); return; }
+  top.left--;
+  vFlipCard(room, p, card, true);
+  if (room.phase !== 'playing' || room.vEnding) { broadcast(room); return; }
+  if (p.status === 'busted') {
+    room.vseq = room.vseq.filter(s => s.playerId !== p.id);
+    room.vQueue = room.vQueue.filter(q => q.byId !== p.id);
+  } else if (top.left <= 0) {
+    room.vseq = room.vseq.filter(s => s !== top);
+  }
+  broadcast(room);
+  vContinue(room);
+}
+
+function vScoreRound(room) {
+  room.phase = 'round_end';
+  room.vseq = [];
+  room.vQueue = [];
+  room.vPending = null;
+  room.vPendingCard = null;
+  const results = room.players.map(p => {
+    const gained = p.status === 'busted' ? 0 : vLineScore(p);
+    const s = statFor(room, p);
+    if (gained > s.bestRound) s.bestRound = gained;
+    p.roundGained = gained;
+    p.totalScore += gained;
+    return { playerId: p.id, name: p.name, gained, total: p.totalScore, status: p.status };
+  });
+  room.lastRoundResult = { round: room.round, flip7PlayerId: room.vFlip7Id, results };
+  broadcastEvent(room, 'round_scored', room.lastRoundResult);
+  broadcast(room);
+  setTimeout(() => {
+    if (room.phase !== 'round_end') return;
+    const top = Math.max(...room.players.map(p => p.totalScore));
+    if (top >= 200) {
+      room.phase = 'game_end';
+      room.winners = room.players.filter(p => p.totalScore === top).map(p => p.id);
+      recordGameResult(room, 'Flip 7: Vengeance');
+      room.lastEvent = 'Game over';
+      broadcastEvent(room, 'game_over', { winners: room.winners, stats: room.stats || null });
+      broadcast(room);
+    } else {
+      room.round++;
+      vStartRound(room);
+    }
+  }, ROUND_DELAY_MS);
+}
+
+/* Would gaining this card bust the player (duplicate beyond what a
+ * held — or incoming — Lucky 13 allows)? An Unlucky 7 never busts. */
+function vGainSafe(p, card) {
+  if (card.kind !== 'number' || card.special === 'unlucky7') return true;
+  const count = vNumbers(p).filter(c => c.value === card.value).length;
+  const hasLucky = vHasSpecial(p, 'lucky13') || card.special === 'lucky13';
+  const limit = card.value === 13 && hasLucky ? 2 : 1;
+  return count < limit;
+}
+
+/* Vengeance bots: same stay thresholds spirit as Flip 7, but the
+ * score they weigh is what the line would settle for at round end —
+ * and holding the Zero means never staying. */
+function vBotDecision(room) {
+  const p = currentPlayer(room);
+  if (!p || !p.isBot || p.status !== 'in') return;
+  if (room.vPending || room.vseq.length || room.vStage === 'deal') return;
+  if (vHasZero(p)) { vDoHit(room, p); return; }
+  const score = vLineScore(p);
+  const uniques = vUniqueCount(p);
+  const stay = score >= 26 || uniques >= 5 || (score >= 18 && uniques >= 4);
+  if (stay) vDoStay(room, p);
+  else vDoHit(room, p);
+}
+
+function vBotTarget(room) {
+  const pending = room.vPending;
+  if (!pending) return;
+  const bot = room.players.find(p => p.id === pending.byId);
+  if (!bot || !bot.isBot) return;
+  const others = room.players.filter(p => p !== bot && p.status !== 'busted');
+  const byScore = (arr) => [...arr].sort((a, b) => vLineScore(b) - vLineScore(a));
+  const byUniques = (arr) => [...arr].sort((a, b) => vUniqueCount(b) - vUniqueCount(a));
+
+  if (pending.kind === 'modifier') {
+    const leader = byScore(others)[0];
+    const target = leader && vLineScore(leader) > vLineScore(bot) ? leader : bot;
+    vApplyTarget(room, bot, target.id);
+    return;
+  }
+  if (pending.kind === 'jom') {
+    let target;
+    if (vUniqueCount(bot) <= 2 && vLineScore(bot) < 15) target = bot;
+    else target = byUniques(others)[0] || bot;
+    vApplyTarget(room, bot, target.id);
+    return;
+  }
+  if (pending.kind === 'flip4') {
+    const target = vUniqueCount(bot) <= 1 ? bot : (byUniques(others)[0] || bot);
+    vApplyTarget(room, bot, target.id);
+    return;
+  }
+  if (pending.kind === 'steal') {
+    const table = [];
+    for (const o of others) for (const c of o.line) table.push({ owner: o, card: c });
+    const numbers = table.filter(t => t.card.kind === 'number');
+    const luckyPair = numbers.find(t => t.card.special === 'lucky13' && vNumbers(bot).some(c => c.value === 13));
+    const safe = numbers.filter(t => vGainSafe(bot, t.card)).sort((a, b) => b.card.value - a.card.value);
+    const unlucky = numbers.find(t => t.card.special === 'unlucky7');
+    const pick = luckyPair || safe[0] || (unlucky && vLineScore(bot) <= 10 ? unlucky : null) || numbers.sort((a, b) => b.card.value - a.card.value)[0];
+    if (pick) { vApplyTarget(room, bot, pick.owner.id, pick.card.id); return; }
+    // Only modifiers on the table: take the least harmful one (the
+    // card must be played — leaving the prompt open stalls the game).
+    const mods = table.filter(t => t.card.kind === 'modifier')
+      .sort((a, b) => (a.card.mod === 'divide' ? 99 : a.card.value) - (b.card.mod === 'divide' ? 99 : b.card.value));
+    if (mods[0]) vApplyTarget(room, bot, mods[0].owner.id, mods[0].card.id);
+    return;
+  }
+  if (pending.kind === 'discard') {
+    const zero = bot.line.find(c => c.special === 'zero');
+    if (zero) { vApplyTarget(room, bot, bot.id, zero.id); return; }
+    for (const o of others) {
+      const lucky = o.line.find(c => c.special === 'lucky13');
+      if (lucky && o.line.filter(c => c.kind === 'number' && c.value === 13).length >= 2) {
+        vApplyTarget(room, bot, o.id, lucky.id);
+        return;
+      }
+    }
+    const leader = byScore(others.filter(o => o.line.some(c => c.kind === 'number')))[0];
+    if (leader) {
+      const top = leader.line.filter(c => c.kind === 'number').sort((a, b) => b.value - a.value)[0];
+      vApplyTarget(room, bot, leader.id, top.id);
+      return;
+    }
+    const anyHolder = others.find(o => o.line.length) || (bot.line.length ? bot : null);
+    if (anyHolder) vApplyTarget(room, bot, anyHolder.id, anyHolder.line[0].id);
+    return;
+  }
+  if (pending.kind === 'swap') {
+    const myMod = bot.line.find(c => c.kind === 'modifier');
+    const myLowest = vNumbers(bot).sort((a, b) => a.value - b.value)[0];
+    const leader = byScore(others.filter(o => o.line.length))[0];
+    if (leader) {
+      const theirBest = leader.line.filter(c => c.kind === 'number' && vGainSafe(bot, c)).sort((a, b) => b.value - a.value)[0];
+      if (theirBest && myMod) { vApplyTarget(room, bot, leader.id, myMod.id, theirBest.id); return; }
+      if (theirBest && myLowest && theirBest.value > myLowest.value) { vApplyTarget(room, bot, leader.id, myLowest.id, theirBest.id); return; }
+    }
+    const holders = others.filter(o => o.line.length);
+    const myFirst = bot.line[0];
+    if (holders[0] && myFirst) { vApplyTarget(room, bot, holders[0].id, myFirst.id, holders[0].line[0].id); return; }
+    // The bot holds nothing itself: swap two other players' cards
+    // (the rules allow playing Swap entirely between opponents).
+    if (holders.length >= 2) vApplyTarget(room, bot, holders[0].id, holders[0].line[0].id, holders[1].line[0].id);
+    return;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Shared ElMunBut score table                                         */
 /*                                                                     */
 /* One synced table for the whole crew (Matthew, 15 Nov 2026): every   */
@@ -1453,6 +2165,7 @@ function startServer(port) {
         player.isBot = true;
         broadcast(roomRef);
         if (roomRef.game === 'flip7') f7Continue(roomRef);
+        else if (roomRef.game === 'vengeance') vContinue(roomRef);
         else scheduleBot(roomRef);
       }
     }
@@ -1527,6 +2240,7 @@ function startServer(port) {
       if (!roomRef.players.some(p => p.humanSeat && p.reclaimable)) { closeRoomNow(roomRef); return; }
       broadcast(roomRef);
       if (roomRef.game === 'flip7') f7Continue(roomRef);
+      else if (roomRef.game === 'vengeance') vContinue(roomRef);
       else scheduleBot(roomRef);
     }
   }
@@ -1595,7 +2309,7 @@ function startServer(port) {
             name = IDENTITIES.get(presented).name;
             identityToken = presented;
           }
-          const gameFilter = msg.game === 'flip7' ? 'flip7' : (msg.game === 'fivecrowns' ? 'fivecrowns' : null);
+          const gameFilter = msg.game === 'flip7' ? 'flip7' : (msg.game === 'fivecrowns' ? 'fivecrowns' : (msg.game === 'vengeance' ? 'vengeance' : null));
           const found = (identityToken || name) ? findUserSeat(gameFilter, identityToken, name) : null;
           send(ws, {
             type: 'my_room', game: gameFilter,
@@ -1619,7 +2333,7 @@ function startServer(port) {
             return fail(name + ' is set up as a remembered identity on another device — open the page on that device, or use a different name');
           }
           if (!name) return fail('a display name is required');
-          const gameWanted = msg.game === 'flip7' ? 'flip7' : 'fivecrowns';
+          const gameWanted = msg.game === 'flip7' ? 'flip7' : msg.game === 'vengeance' ? 'vengeance' : 'fivecrowns';
           // Already in a lobby for this game? Creating again (the app
           // glitched, or the page was reopened) returns that room
           // instead of piling up duplicate lobbies for the same user.
@@ -1645,6 +2359,11 @@ function startServer(port) {
             f7Stage: 'decide', f7Scheduled: false, flip7PlayerId: null,
             f7discard: [], f7Ending: false, scoreRecorded: false,
             f7Used: [], f7DeckInPlay: false,
+            // Vengeance state (unused in other rooms).
+            vseq: [], vQueue: [], vPending: null, vPendingCard: null,
+            vStage: 'decide', vDealIdx: 0, vScheduled: false, vEnding: false,
+            vFlip7Id: null, vJomStayId: null, vTurnDone: false,
+            vdiscard: [], vUsed: [], vDeckInPlay: false,
           };
           me = makePlayer(name, false);
           me.ws = ws; me.connected = true;
@@ -1661,7 +2380,7 @@ function startServer(port) {
           // Open games list (Matthew, 16 Nov 2026): lobby rooms waiting
           // for players, so the crew can join straight from the page
           // without swapping to a messenger app for the room code.
-          const gameFilter = msg.game === 'flip7' ? 'flip7' : (msg.game === 'fivecrowns' ? 'fivecrowns' : null);
+          const gameFilter = msg.game === 'flip7' ? 'flip7' : (msg.game === 'fivecrowns' ? 'fivecrowns' : (msg.game === 'vengeance' ? 'vengeance' : null));
           const open = [];
           for (const r of rooms.values()) {
             if (r.phase !== 'lobby' || r.players.length >= 6) continue;
@@ -1792,6 +2511,7 @@ function startServer(port) {
           room.lastRoundResult = null;
           room.winners = null;
           if (room.game === 'flip7') f7StartRound(room);
+          else if (room.game === 'vengeance') vStartRound(room);
           else startRound(room);
           break;
         }
@@ -1834,6 +2554,27 @@ function startServer(port) {
           if (!room || !me) return fail('join a room first');
           if (room.game !== 'flip7') return fail('that move is for Flip 7');
           const err = f7ApplyTarget(room, me, String(msg.targetId || ''));
+          if (err) fail(err);
+          break;
+        }
+        case 'v_hit': {
+          if (!room || !me) return fail('join a room first');
+          if (room.game !== 'vengeance') return fail('that move is for Flip 7: Vengeance');
+          const err = vDoHit(room, me);
+          if (err) fail(err);
+          break;
+        }
+        case 'v_stay': {
+          if (!room || !me) return fail('join a room first');
+          if (room.game !== 'vengeance') return fail('that move is for Flip 7: Vengeance');
+          const err = vDoStay(room, me);
+          if (err) fail(err);
+          break;
+        }
+        case 'v_target': {
+          if (!room || !me) return fail('join a room first');
+          if (room.game !== 'vengeance') return fail('that move is for Flip 7: Vengeance');
+          const err = vApplyTarget(room, me, String(msg.targetId || ''), String(msg.cardId || ''), String(msg.cardId2 || ''));
           if (err) fail(err);
           break;
         }
@@ -1891,6 +2632,7 @@ function startServer(port) {
         room.lastEvent = me.name + ' disconnected — a bot is covering their seat, they can rejoin';
         broadcast(room);
         if (room.game === 'flip7') f7Continue(room);
+        else if (room.game === 'vengeance') vContinue(room);
         else scheduleBot(room);
       }
     });
@@ -1909,4 +2651,7 @@ if (require.main === module) startServer(PORT);
 module.exports = {
   createDeck, validateMeld, findMelds, tryOut, chooseDiscard, deadwoodValue, handScore, isWild, startServer,
   f7CreateDeck, f7LineScore, f7UniqueCount,
+  vCreateDeck, vLineScore, vUniqueCount, vDupValue,
+  vFlipCard, vApplyTarget, vSeqStep, vRevalidate, vAfterGain,
+  vContinue, vBotTarget, vTargetViable,
 };
