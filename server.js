@@ -719,7 +719,19 @@ function f7StateFor(room, viewer) {
     deckCount: room.stock.length,
     flipping: room.f7seq.length > 0, // a Flip Three sequence is mid-flight
     ending: !!room.f7Ending, // the round's last card has landed; results follow in a beat
-    pendingAction: room.pendingAction ? { kind: room.pendingAction.kind, byId: room.pendingAction.byId } : null,
+    pendingAction: room.pendingAction ? {
+      kind: room.pendingAction.kind, byId: room.pendingAction.byId,
+      // The flipped card is public information (it is face-up on the
+      // table in the physical game), so broadcast it like Vengeance
+      // does: every client renders it in the flipper's panel while
+      // they choose a target. (Matthew, 30 Nov 2026)
+      card: room.pendingCard ? {
+        kind: room.pendingCard.kind,
+        action: room.pendingCard.action || null,
+        mod: room.pendingCard.mod || null,
+        value: room.pendingCard.value != null ? room.pendingCard.value : null,
+      } : null,
+    } : null,
     you: viewer ? { id: viewer.id } : null,
     players: room.players.map(p => ({
       id: p.id,
