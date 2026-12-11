@@ -1160,7 +1160,10 @@ function f7BotTarget(room) {
 /* - Scoring: sum numbers, halve for the divide card (round down),     */
 /*   subtract the minus modifiers (never below zero), +15 for a        */
 /*   Flip 7. The game ends at the end of the round in which someone    */
-/*   reaches 200; the highest total wins. No chase rule.               */
+/*   reaches 200; the highest total wins. (Bot behaviour still uses    */
+/*   the Flip 7 chase rule — see vChaseTarget; the rulebook's "no      */
+/*   chase" is about the game-end condition, not how a player plays    */
+/*   the last round.)                                                  */
 /* ------------------------------------------------------------------ */
 let vSeq = 0;
 
@@ -1742,15 +1745,44 @@ function vGainSafe(p, card) {
   return count < limit;
 }
 
+/* The score to beat once someone has STAYED on a total of 200+ this
+ * round (Matthew, 11 Dec 2026 — the Flip 7 chase rule from 18 Nov,
+ * which Vengeance originally missed: Millard stayed on 194 with
+ * Matthew already stayed on 206). The game ends at the end of this
+ * round and the highest total wins, so a bot still in has to chase:
+ * staying below the target loses anyway. Scores settle only at
+ * round end and a stayed player's line can still be hit by
+ * modifiers, so the target is read live off the stayed players'
+ * current lines. 0 = nobody has stayed on 200+ yet. */
+function vChaseTarget(room) {
+  let target = 0;
+  for (const p of room.players) {
+    if (p.status === 'stayed') {
+      const total = p.totalScore + vLineScore(p);
+      if (total >= 200 && total > target) target = total;
+    }
+  }
+  return target;
+}
+
 /* Vengeance bots: same stay thresholds spirit as Flip 7, but the
  * score they weigh is what the line would settle for at round end —
- * and holding the Zero means never staying. */
+ * and holding the Zero means never staying. Chase rule: once a
+ * target exists (see vChaseTarget), a bot keeps flipping — ignoring
+ * its normal stay thresholds — until staying would at least match
+ * the target, and only then stays. */
 function vBotDecision(room) {
   const p = currentPlayer(room);
   if (!p || !p.isBot || p.status !== 'in') return;
   if (room.vPending || room.vseq.length || room.vStage === 'deal') return;
   if (vHasZero(p)) { vDoHit(room, p); return; }
   const score = vLineScore(p);
+  const target = vChaseTarget(room);
+  if (target) {
+    if (p.totalScore + score >= target) vDoStay(room, p);
+    else vDoHit(room, p);
+    return;
+  }
   const uniques = vUniqueCount(p);
   const stay = score >= 26 || uniques >= 5 || (score >= 18 && uniques >= 4);
   if (stay) vDoStay(room, p);
@@ -2665,5 +2697,5 @@ module.exports = {
   f7CreateDeck, f7LineScore, f7UniqueCount,
   vCreateDeck, vLineScore, vUniqueCount, vDupValue,
   vFlipCard, vApplyTarget, vSeqStep, vRevalidate, vAfterGain,
-  vContinue, vBotTarget, vTargetViable,
+  vContinue, vBotTarget, vTargetViable, vChaseTarget,
 };
