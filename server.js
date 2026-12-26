@@ -707,6 +707,37 @@ function f7Worth(p) {
   return p.banked; // banked / frozen: locked-in amount
 }
 
+/* Public summary of a card, safe to broadcast (every flipped card is
+ * face-up on the table in both Flip 7 games). */
+function cardSummary(card) {
+  if (!card) return null;
+  return {
+    kind: card.kind,
+    action: card.action || null,
+    mod: card.mod || null,
+    value: card.value != null ? card.value : null,
+  };
+}
+
+/* Record a resolved action/modifier card so clients can animate it:
+ * the card flips in the actor's panel, travels to the player it was
+ * used on, then lands on the discard pile (Matthew, 26 Dec 2026).
+ * targetId null = fizzled with nobody to target, straight to discard.
+ * stays = the card ends in the target's line (modifier, Second Chance
+ * gift) instead of the discard pile. targetId2 is Swap's second player. */
+function recordAction(room, player, kind, card, targetId, targetId2, stays) {
+  room.actionSeq = (room.actionSeq || 0) + 1;
+  room.lastAction = {
+    seq: room.actionSeq,
+    byId: player.id,
+    kind,
+    card: cardSummary(card),
+    targetId: targetId || null,
+    targetId2: targetId2 || null,
+    stays: !!stays,
+  };
+}
+
 function f7StateFor(room, viewer) {
   return {
     type: 'state',
@@ -748,6 +779,9 @@ function f7StateFor(room, viewer) {
       hasSecondChance: f7HasSecond(p),
       roundGained: p.roundGained || 0,
     })),
+    lastAction: room.lastAction || null,
+    discardTop: cardSummary((room.f7discard || [])[(room.f7discard || []).length - 1]),
+    discardCount: (room.f7discard || []).length,
     lastRoundResult: room.lastRoundResult,
     winners: room.winners,
     lastEvent: room.lastEvent,
@@ -775,6 +809,7 @@ function f7StartRound(room) {
   room.f7seq = [];
   room.pendingAction = null;
   room.pendingCard = null;
+  room.lastAction = null;
   room.f7Stage = 'decide';
   room.flip7PlayerId = null;
   room.f7Ending = false;
@@ -961,6 +996,7 @@ function f7ResolveDrawn(room, player, card) {
     const takers = room.players.filter(p => p !== player && p.status === 'in' && !f7HasSecond(p));
     if (!takers.length) {
       room.f7discard.push(card);
+      recordAction(room, player, 'gift', card, null, null, false);
       room.lastEvent = player.name + ' flipped a Second Chance but already had one';
       return;
     }
@@ -1003,6 +1039,7 @@ function f7ApplyTarget(room, player, targetId) {
       room.lastEvent = target.name + ' must flip three';
     }
   }
+  recordAction(room, player, kind, card, target.id, null, kind === 'gift');
   room.pendingAction = null;
   room.pendingCard = null;
   broadcast(room);
@@ -1264,6 +1301,9 @@ function vStateFor(room, viewer) {
       lineScore: vWorth(p),
       roundGained: p.roundGained || 0,
     })),
+    lastAction: room.lastAction || null,
+    discardTop: cardSummary((room.vdiscard || [])[(room.vdiscard || []).length - 1]),
+    discardCount: (room.vdiscard || []).length,
     lastRoundResult: room.lastRoundResult,
     winners: room.winners,
     lastEvent: room.lastEvent,
@@ -1284,6 +1324,7 @@ function vStartRound(room) {
   room.vdiscard = [];
   room.vseq = [];
   room.vQueue = [];
+  room.lastAction = null;
   room.vPending = null;
   room.vPendingCard = null;
   room.vJomStayId = null;
@@ -1353,6 +1394,7 @@ function vContinue(room) {
     // fizzle, rather than leaving the flipper stuck on a prompt.
     if (!flipper || !vTargetViable(room, flipper, next.kind)) {
       room.vdiscard.push(next.card);
+      if (flipper) recordAction(room, flipper, next.kind, next.card, null, null, false);
       room.lastEvent = 'The flipped ' + vCardLabel(next.card) + ' had no target left and was discarded';
       broadcast(room);
       vContinue(room);
@@ -1513,6 +1555,7 @@ function vFlipCard(room, player, card, inSeq) {
     // simply discarded (the rulebook's opening-deal case).
     if (!vTargetViable(room, player, card.action)) {
       room.vdiscard.push(card);
+      recordAction(room, player, card.action, card, null, null, false);
       room.lastEvent = player.name + ' flipped ' + vCardLabel(card) + ' — no cards to target, discarded';
       return;
     }
@@ -1603,12 +1646,14 @@ function vApplyTarget(room, player, targetId, cardId, cardId2) {
   if (kind === 'modifier') {
     if (!target || target.status === 'busted') return 'choose a player who has not busted';
     target.line.push(card);
+    recordAction(room, player, kind, card, target.id, null, true);
     room.lastEvent = player.name + ' gave ' + target.name + ' the ' + vCardLabel(card) + ' modifier';
     return done(null);
   }
   if (kind === 'jom') {
     if (!target || target.status === 'busted') return 'choose a player who has not busted';
     room.vdiscard.push(card);
+    recordAction(room, player, kind, card, target.id, null, false);
     room.lastEvent = player.name + ' played Just One More on ' + target.name;
     room.vJomStayId = target.id;
     // Clear the pending BEFORE the forced card flips, so a card the
@@ -1625,6 +1670,7 @@ function vApplyTarget(room, player, targetId, cardId, cardId2) {
   if (kind === 'flip4') {
     if (!target || target.status === 'busted') return 'choose a player who has not busted';
     room.vdiscard.push(card);
+    recordAction(room, player, kind, card, target.id, null, false);
     room.vseq.push({ playerId: target.id, left: 4 });
     room.lastEvent = player.name + ' played Flip Four on ' + target.name;
     return done(null);
@@ -1640,6 +1686,7 @@ function vApplyTarget(room, player, targetId, cardId, cardId2) {
     statFor(room, found.owner).robbed++;
     room.lastEvent = player.name + ' stole the ' + vCardLabel(found.card) + ' from ' + found.owner.name;
     room.vdiscard.push(card);
+    recordAction(room, player, kind, card, found.owner.id, null, false);
     vRevalidate(room, found.owner);
     vAfterGain(room, player, found.card);
     return done(null);
@@ -1653,6 +1700,7 @@ function vApplyTarget(room, player, targetId, cardId, cardId2) {
     if (found.owner !== player) statFor(room, found.owner).robbed++;
     room.lastEvent = player.name + ' made ' + found.owner.name + ' discard the ' + vCardLabel(found.card);
     room.vdiscard.push(card);
+    recordAction(room, player, kind, card, found.owner.id, null, false);
     vRevalidate(room, found.owner);
     return done(null);
   }
@@ -1669,6 +1717,7 @@ function vApplyTarget(room, player, targetId, cardId, cardId2) {
     b.owner.line.push(a.card);
     room.lastEvent = player.name + ' swapped ' + a.owner.name + "'s " + vCardLabel(a.card) + ' with ' + b.owner.name + "'s " + vCardLabel(b.card);
     room.vdiscard.push(card);
+    recordAction(room, player, kind, card, a.owner.id, b.owner.id, false);
     vAfterGain(room, a.owner, b.card);
     vAfterGain(room, b.owner, a.card);
     return done(null);
@@ -2397,6 +2446,10 @@ function startServer(port) {
             lastRoundResult: null, winners: null, lastEvent: 'Room created',
             version: 0, botScheduled: false,
             chat: [], chatSeq: 0,
+            // Last resolved Flip 7 action/modifier, for client animation
+            // (Matthew, 26 Dec 2026): seq increments per resolution so
+            // clients can animate each one exactly once.
+            actionSeq: 0, lastAction: null,
             // Flip 7 state (unused in Five Crowns rooms). The flip deck
             // lives in room.stock; f7discard is its reshuffle pile.
             f7seq: [], pendingAction: null, pendingCard: null,
@@ -2698,4 +2751,5 @@ module.exports = {
   vCreateDeck, vLineScore, vUniqueCount, vDupValue,
   vFlipCard, vApplyTarget, vSeqStep, vRevalidate, vAfterGain,
   vContinue, vBotTarget, vTargetViable, vChaseTarget,
+  recordAction, cardSummary, f7StateFor, vStateFor, f7ApplyTarget,
 };
